@@ -1,0 +1,98 @@
+# Temporary workflow for issue #2910: run the regression tests without and with the fix.
+# Lives only on the ci/2910-windows-tests branch; never part of a PR.
+#
+# Expected results:
+#   without-fix: only WebBrowser_MouseActivate_InNestedContainerWhenActive_DoesNotStealFocusFromDocument fails.
+#   with-fix:    every test passes.
+name: test-2910
+
+on:
+  push:
+    branches: [ci/2910-windows-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [without-fix, with-fix]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Remove the fix (product code only; tests stay)
+        if: matrix.variant == 'without-fix'
+        shell: pwsh
+        run: |
+          # 1cd9c11 is the upstream main commit the fix is based on.
+          git checkout 1cd9c11 -- src/System.Windows.Forms/System/Windows/Forms/Controls/WebBrowser/WebBrowserBase.cs
+          git status --short
+
+      - name: Build
+        shell: cmd
+        run: build.cmd -configuration Debug
+
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "$PWD\.dotnet"
+          $env:PATH = "$PWD\.dotnet;$env:PATH"
+          $exe = (Get-ChildItem artifacts\bin -Recurse -Filter 'System.Windows.Forms.Tests.exe' | Where-Object FullName -like '*\Debug\*' | Select-Object -First 1).FullName
+          if (-not $exe) { throw 'Unit test executable not found.' }
+          $results = "$PWD\TestResults\unit"
+          & $exe `
+            --filter-class 'System.Windows.Forms.Tests.WebBrowserTests' `
+            --filter-class 'System.Windows.Forms.Tests.WebBrowserBaseTests' `
+            --filter-class 'System.Windows.Forms.Tests.WebBrowserContainerTests' `
+            --filter-class 'System.Windows.Forms.Tests.WebBrowserSiteTests' `
+            --filter-class 'System.Windows.Forms.Tests.SplitContainerTests' `
+            --filter-class 'System.Windows.Forms.Tests.AxHostTests' `
+            --results-directory $results --report-trx --report-trx-filename 'unit.trx' | Out-Host
+          $exitCode = $LASTEXITCODE
+          Write-Host "Exit code: $exitCode (0 = all passed, 2 = a test failed, 8 = no tests ran)"
+
+          [xml]$trx = Get-Content "$results\unit.trx"
+          $counters = $trx.TestRun.ResultSummary.Counters
+          Write-Host "Total: $($counters.total), passed: $($counters.passed), failed: $($counters.failed)"
+          $failed = @($trx.TestRun.Results.UnitTestResult | Where-Object outcome -eq 'Failed' | ForEach-Object testName)
+          $failed | ForEach-Object { Write-Host "FAILED: $_" }
+
+          if ('${{ matrix.variant }}' -eq 'with-fix') {
+            if ($exitCode -ne 0) { throw 'Expected every test to pass with the fix.' }
+          }
+          else {
+            $expected = 'WebBrowser_MouseActivate_InNestedContainerWhenActive_DoesNotStealFocusFromDocument'
+            if ($exitCode -ne 2 -or $failed.Count -ne 1 -or $failed[0] -notlike "*$expected*") {
+              throw "Expected exactly one failure without the fix: $expected"
+            }
+
+            Write-Host 'As expected: the regression test fails without the fix, and nothing else does.'
+          }
+
+      - name: UI double-click tests
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "$PWD\.dotnet"
+          $env:PATH = "$PWD\.dotnet;$env:PATH"
+          $exe = (Get-ChildItem artifacts\bin -Recurse -Filter 'System.Windows.Forms.UI.IntegrationTests.exe' | Where-Object FullName -like '*\Debug\*' | Select-Object -First 1).FullName
+          if (-not $exe) { throw 'UI integration test executable not found.' }
+          & $exe --filter-class 'System.Windows.Forms.UITests.WebBrowserTests' --output Detailed `
+            --results-directory "$PWD\TestResults\ui" --report-trx --report-trx-filename 'ui.trx' | Out-Host
+          Write-Host "Exit code: $LASTEXITCODE (0 = all passed, 2 = a test failed, 8 = no tests ran)"
+          exit $LASTEXITCODE
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.variant }}
+          path: TestResults/**
+          if-no-files-found: ignore
+          retention-days: 7
