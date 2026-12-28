@@ -4,6 +4,7 @@
 # Expected results:
 #   without-fix: only WebBrowser_MouseActivate_InNestedContainerWhenActive_DoesNotStealFocusFromDocument fails.
 #   with-fix:    every test passes.
+# Each job is green when its expectation holds, and writes a results table to the run summary.
 name: test-2910
 
 on:
@@ -64,8 +65,19 @@ jobs:
           $failed = @($trx.TestRun.Results.UnitTestResult | Where-Object outcome -eq 'Failed' | ForEach-Object testName)
           $failed | ForEach-Object { Write-Host "FAILED: $_" }
 
+          $summary = @(
+            "## Unit tests: ${{ matrix.variant }}",
+            '',
+            '| Total | Passed | Failed |',
+            '|---|---|---|',
+            "| $($counters.total) | $($counters.passed) | $($counters.failed) |",
+            ''
+          )
+          $summary += $failed | ForEach-Object { "- Failed: ``$($_ -replace '^.*\.', '')``" }
+
           if ('${{ matrix.variant }}' -eq 'with-fix') {
             if ($exitCode -ne 0) { throw 'Expected every test to pass with the fix.' }
+            $summary += 'As expected: every test passes with the fix.'
           }
           else {
             $expected = 'WebBrowser_MouseActivate_InNestedContainerWhenActive_DoesNotStealFocusFromDocument'
@@ -73,8 +85,14 @@ jobs:
               throw "Expected exactly one failure without the fix: $expected"
             }
 
-            Write-Host 'As expected: the regression test fails without the fix, and nothing else does.'
+            $summary += '', 'As expected: without the fix, only the new regression test fails.'
           }
+
+          $summary | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $summary | ForEach-Object { Write-Host $_ }
+
+          # The test run's own exit code is 2 when the expected failure happens; the check above decides.
+          exit 0
 
       - name: UI double-click tests
         shell: pwsh
